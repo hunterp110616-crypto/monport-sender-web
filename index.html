@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monport Sender (Web)</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #1a1a1a; color: #eee; margin: 0; padding: 16px; }
+  h1 { font-size: 18px; margin: 0 0 12px; }
+  button { font-size: 15px; padding: 10px 14px; margin: 4px; border-radius: 8px; border: 1px solid #444; background: #2a2a2a; color: #eee; cursor: pointer; }
+  button:active { background: #3a3a3a; }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  input[type=text], input[type=number] { font-size: 15px; padding: 6px; border-radius: 6px; border: 1px solid #444; background: #111; color: #eee; width: 70px; }
+  #status { font-weight: bold; margin-bottom: 8px; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
+  .jogRow { display: flex; justify-content: center; }
+  .jogBtn { width: 64px; height: 50px; font-size: 16px; }
+  #console { background: #000; color: #3f3; font-family: monospace; font-size: 12px; padding: 8px; height: 220px; overflow-y: auto; white-space: pre-wrap; border-radius: 6px; margin-top: 10px; }
+  .section { margin-top: 18px; font-weight: bold; border-top: 1px solid #333; padding-top: 10px; }
+</style>
+</head>
+<body>
+
+<h1>Monport Sender (Web)</h1>
+<div id="status">Not connected</div>
+<button id="connectBtn">Connect to laser (USB)</button>
+
+<div class="row">
+  <button id="homeBtn">Home ($H)</button>
+  <button id="unlockBtn">Unlock ($X)</button>
+  <button id="resetBtn">Reset</button>
+</div>
+
+<div class="section">Jog</div>
+<div class="jogRow"><button class="jogBtn" id="yPlus">Y+</button></div>
+<div class="jogRow">
+  <button class="jogBtn" id="xMinus">X-</button>
+  <button class="jogBtn" id="zPlus">Z+</button>
+  <button class="jogBtn" id="xPlus">X+</button>
+</div>
+<div class="jogRow"><button class="jogBtn" id="yMinus">Y-</button></div>
+<div class="jogRow"><button class="jogBtn" id="zMinus">Z-</button></div>
+
+<div class="row">
+  <label>Step (mm) <input type="number" id="step" value="1"></label>
+  <label>Feed (mm/min) <input type="number" id="feed" value="1000"></label>
+</div>
+
+<div class="section">Job</div>
+<div class="row">
+  <input type="file" id="fileInput" accept=".gcode,.nc,.txt,.ngc">
+  <span id="fileInfo">No file loaded</span>
+</div>
+<div class="row">
+  <button id="startBtn">Start</button>
+  <button id="pauseBtn">Pause</button>
+  <button id="stopBtn">Stop</button>
+</div>
+
+<div class="section">Console</div>
+<div id="console"></div>
+
+<script>
+let port, reader, writer, keepReading = false;
+let gcodeLines = [];
+let jobRunning = false, jobPaused = false, jobStop = false;
+let lineResolvers = [];
+
+function log(msg) {
+  const c = document.getElementById('console');
+  c.textContent += msg + "\n";
+  c.scrollTop = c.scrollHeight;
+}
+
+function setStatus(text) {
+  document.getElementById('status').textContent = text;
+}
+
+async function connect() {
+  if (!('serial' in navigator)) {
+    log("This browser doesn't support Web Serial. Use Chrome or Edge (desktop, or Chrome on Android).");
+    return;
+  }
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    setStatus("Connected");
+    log("Connected at 115200 baud.");
+    keepReading = true;
+    readLoop();
+  } catch (e) {
+    log("Connect failed/cancelled: " + e.message);
+  }
+}
+
+async function readLoop() {
+  const textDecoder = new TextDecoderStream();
+  const readableStreamClosed = port.readable.pipeTo(textDecoder.writable);
+  reader = textDecoder.readable.getReader();
+  let buffer = "";
+  try {
+    while (keepReading) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        buffer += value;
+        let idx;
+        while ((idx = buffer.search(/[\r\n]/)) >= 0) {
+          const line = buffer.slice(0, idx).trim();
+          buffer = buffer.slice(idx + 1);
+          if (line.length > 0) {
+            log("< " + line);
+            if (lineResolvers.length > 0) {
+              const resolve = lineResolvers.shift();
+              resolve(line);
+            }
+          }
+        }
+      }
+    }
+  } catch (e) {
+    log("Read error: " + e.message);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+function waitForResponse(timeoutMs) {
+  return new Promise((resolve) => {
+    lineResolvers.push(resolve);
+    setTimeout(() => {
+      const idx = lineResolvers.indexOf(resolve);
+      if (idx >= 0) { lineResolvers.splice(idx, 1); resolve(null); }
+    }, timeoutMs);
+  });
+}
+
+async function sendLine(line) {
+  if (!port || !port.writable) { log("Not connected."); return; }
+  const w = port.writable.getWriter();
+  try {
+    await w.write(new TextEncoder().encode(line + "\n"));
+  } finally {
+    w.releaseLock();
+  }
+}
+
+async function sendRealtime(byte) {
+  if (!port || !port.writable) return;
+  const w = port.writable.getWriter();
+  try {
+    await w.write(new Uint8Array([byte]));
+  } finally {
+    w.releaseLock();
+  }
+}
+
+function jog(axis, dir) {
+  const step = parseFloat(document.getElementById('step').value) || 1;
+  const feed = parseInt(document.getElementById('feed').value) || 1000;
+  const amount = step * dir;
+  sendLine(`$J=G91 G21 ${axis}${amount} F${feed}`);
+}
+
+document.getElementById('connectBtn').onclick = connect;
+document.getElementById('homeBtn').onclick = () => sendLine('$H');
+document.getElementById('unlockBtn').onclick = () => sendLine('$X');
+document.getElementById('resetBtn').onclick = () => sendRealtime(0x18);
+document.getElementById('xPlus').onclick = () => jog('X', 1);
+document.getElementById('xMinus').onclick = () => jog('X', -1);
+document.getElementById('yPlus').onclick = () => jog('Y', 1);
+document.getElementById('yMinus').onclick = () => jog('Y', -1);
+document.getElementById('zPlus').onclick = () => jog('Z', 1);
+document.getElementById('zMinus').onclick = () => jog('Z', -1);
+
+document.getElementById('fileInput').onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const text = await file.text();
+  gcodeLines = text.split(/\r?\n/)
+    .map(l => l.split(';')[0].split('(')[0].trim())
+    .filter(l => l.length > 0);
+  document.getElementById('fileInfo').textContent = `${gcodeLines.length} G-code lines loaded`;
+  log(`Loaded ${gcodeLines.length} lines from ${file.name}.`);
+};
+
+document.getElementById('startBtn').onclick = async () => {
+  if (gcodeLines.length === 0) { log("No file loaded."); return; }
+  if (!port) { log("Not connected."); return; }
+  if (jobRunning) { log("Job already running."); return; }
+  jobRunning = true; jobPaused = false; jobStop = false;
+  log(`Job started: ${gcodeLines.length} lines.`);
+  let sent = 0;
+  for (const line of gcodeLines) {
+    if (jobStop) break;
+    while (jobPaused && !jobStop) await new Promise(r => setTimeout(r, 200));
+    if (jobStop) break;
+    await sendLine(line);
+    const resp = await waitForResponse(15000);
+    if (resp === null) { log("Timed out waiting for response, stopping job."); break; }
+    if (resp.startsWith('error')) log(`GRBL error on line '${line}': ${resp}`);
+    sent++;
+    if (sent % 20 === 0) document.getElementById('fileInfo').textContent = `${sent} / ${gcodeLines.length} lines sent`;
+  }
+  document.getElementById('fileInfo').textContent = `${sent} / ${gcodeLines.length} lines sent` + (jobStop ? " (stopped)" : " (done)");
+  log("Job finished.");
+  jobRunning = false;
+};
+
+document.getElementById('pauseBtn').onclick = () => {
+  jobPaused = !jobPaused;
+  if (jobPaused) { sendRealtime(0x21); log("Paused."); }
+  else { sendRealtime(0x7E); log("Resumed."); }
+};
+
+document.getElementById('stopBtn').onclick = () => {
+  jobStop = true; jobPaused = false; log("Stop requested.");
+};
+</script>
+</body>
+</html>
